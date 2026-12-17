@@ -185,6 +185,8 @@ const AdmissionForm = () => {
   const [cameraError, setCameraError] = useState('');
   const [scriptLanguage, setScriptLanguage] = useState('english'); // 'english' | 'hindi'
   const [isLegalAccepted, setIsLegalAccepted] = useState(false);
+  const [pincodeLookup, setPincodeLookup] = useState({ status: 'idle', message: '', officeName: '', offices: [] });
+  const lastResolvedPinRef = useRef('');
 
   const videoRef = useRef(null);
   const mediaRecorderRef = useRef(null);
@@ -204,27 +206,53 @@ const AdmissionForm = () => {
     if (isGpsDetecting.current) return;
 
     const pin = formData.pincode.trim();
-    if (pin.length !== 6) return;
+    if (pin.length !== 6) {
+      lastResolvedPinRef.current = '';
+      setPincodeLookup({ status: 'idle', message: '', officeName: '', offices: [] });
+      return;
+    }
+
+    if (lastResolvedPinRef.current === pin) return;
 
     const controller = new AbortController();
     const fetchLocationByPincode = async () => {
+      setPincodeLookup({ status: 'loading', message: 'Looking up PIN code...', officeName: '', offices: [] });
       try {
         const result = await lookupPincodeLocation(pin, { signal: controller.signal });
-        if (result?.state) {
+        if (result.status === 'success') {
+          lastResolvedPinRef.current = pin;
           setFormData(prev => ({
             ...prev,
-            state: result.state,
+            state: result.state || prev.state,
             city: result.city || prev.city
           }));
           setLocationDetected(true);
-          showAlert(`Location detected: ${result.city || result.state}`, 'success');
+          setPincodeLookup({
+            status: 'success',
+            message: `${result.officeName ? result.officeName + ' • ' : ''}${result.city || result.district}, ${result.state}`,
+            officeName: result.officeName || '',
+            offices: result.offices || []
+          });
+          showAlert(`Location detected: ${result.officeName || result.city || result.state}`, 'success');
         } else {
-          showAlert('Could not detect location for this PIN code. Please select State & City manually.', 'warning');
+          setPincodeLookup({
+            status: result.status,
+            message: result.error || 'No postal details found for this PIN code.',
+            officeName: '',
+            offices: []
+          });
+          showAlert(result.error || 'Could not detect location for this PIN code. Please select State & City manually.', 'warning');
         }
       } catch (err) {
         if (err.name !== 'AbortError') {
           console.error('Pincode lookup failed', err);
-          showAlert('Could not detect location for this PIN code. Please select State & City manually.', 'warning');
+          setPincodeLookup({
+            status: 'error',
+            message: 'Unable to fetch PIN code details. Please select State & City manually.',
+            officeName: '',
+            offices: []
+          });
+          showAlert('Unable to fetch PIN code details. Please select State & City manually.', 'warning');
         }
       }
     };
@@ -1264,6 +1292,15 @@ Submitted via PMI Services Exam Portal
                   value={formData.pincode}
                   onChange={e => setFormData({ ...formData, pincode: e.target.value.replace(/\D/g, '').slice(0, 6) })}
                 />
+                {pincodeLookup.status !== 'idle' && (
+                  <p className={`text-[11px] font-medium ml-4 ${
+                    pincodeLookup.status === 'success' ? 'text-emerald-600' :
+                    pincodeLookup.status === 'loading' ? 'text-slate-500' :
+                    'text-amber-600'
+                  }`}>
+                    {pincodeLookup.message}
+                  </p>
+                )}
               </div>
               <div className="space-y-2">
                 <label className="text-[10px] font-black uppercase tracking-widest text-slate-400 ml-4">

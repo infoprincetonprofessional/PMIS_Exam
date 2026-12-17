@@ -1,3 +1,5 @@
+import { fetchPincodeDetails, IndiaPincodeApiError } from './indiaPincodeApi.js';
+
 // A comprehensive, optimized, and complete dataset of all 28 Indian States and 8 Union Territories 
 // including all major administrative districts to ensure 100% KYC detection coverage.
 
@@ -232,108 +234,61 @@ export function matchIndianCity(matchedState, candidates = []) {
   return valid[0];
 }
 
-async function fetchJsonWithTimeout(url, externalSignal, timeoutMs = 5000) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  const onExternalAbort = () => controller.abort();
-  if (externalSignal) {
-    if (externalSignal.aborted) {
-      clearTimeout(timer);
-      throw new DOMException('Aborted', 'AbortError');
-    }
-    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
-  }
-
-  try {
-    const res = await fetch(url, { signal: controller.signal });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.json();
-  } finally {
-    clearTimeout(timer);
-    if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
-  }
-}
-
 /**
- * Resolves `{ state, city }` for a 6-digit Indian PIN code using multiple
- * HTTPS + CORS-compatible providers with automatic fallback.
+ * Resolves `{ status, state, city, district, officeName, offices, error }` for a 6-digit
+ * Indian PIN code using the India Pincode API (`https://aniket-thapa.github.io/india-pincode-api`).
  */
-export async function lookupPincodeLocation(pin, { signal } = {}) {
-  const cleanedPin = String(pin || '').trim();
-  if (!/^\d{6}$/.test(cleanedPin)) return null;
-
-  // 1. Zippopotam.us (Cloudflare-backed, CORS-enabled, reliable HTTPS)
+export async function lookupPincodeLocation(pin, { signal, fetchImpl } = {}) {
   try {
-    const data = await fetchJsonWithTimeout(`https://api.zippopotam.us/in/${cleanedPin}`, signal);
-    const place = data?.places?.[0];
-    if (place) {
-      const state = matchIndianState(place.state);
-      if (state) {
-        const city = matchIndianCity(state, [place['place name']]);
-        return { state, city };
-      }
+    const result = await fetchPincodeDetails(pin, { signal, fetchImpl });
+    if (!result.offices || result.offices.length === 0) {
+      return {
+        status: 'empty',
+        state: matchIndianState(result.state),
+        city: '',
+        district: result.district,
+        officeName: '',
+        offices: [],
+        error: 'No post offices found for this PIN code.'
+      };
     }
-  } catch (err) {
-    if (err.name === 'AbortError' && signal?.aborted) throw err;
-  }
 
-  // 2. Photon (Komoot/OSM, CORS-enabled, includes county/district)
-  try {
-    const data = await fetchJsonWithTimeout(
-      `https://photon.komoot.io/api/?q=${cleanedPin}%20India&limit=3`,
-      signal
-    );
-    const match = (data?.features || []).find(f => {
-      const p = f?.properties;
-      return p?.countrycode === 'IN' && (!p.postcode || p.postcode === cleanedPin);
-    });
-    if (match?.properties) {
-      const p = match.properties;
-      const state = matchIndianState(p.state);
-      if (state) {
-        const city = matchIndianCity(state, [p.county, p.city, p.district, p.name]);
-        return { state, city };
-      }
+    const firstOffice = result.offices[0];
+    const matchedState = matchIndianState(result.state);
+    const matchedCity = matchIndianCity(matchedState, [result.district, firstOffice.officeName]);
+
+    return {
+      status: 'success',
+      state: matchedState || result.state,
+      city: matchedCity || result.district || firstOffice.officeName,
+      district: result.district,
+      officeName: firstOffice.officeName,
+      offices: result.offices,
+      error: null
+    };
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      throw err;
     }
-  } catch (err) {
-    if (err.name === 'AbortError' && signal?.aborted) throw err;
-  }
-
-  // 3. India Post API (fallback when SSL/network allows)
-  try {
-    const data = await fetchJsonWithTimeout(
-      `https://api.postalpincode.in/pincode/${cleanedPin}`,
-      signal
-    );
-    const postOffice = data?.[0]?.Status === 'Success' ? data[0]?.PostOffice?.[0] : null;
-    if (postOffice) {
-      const state = matchIndianState(postOffice.State);
-      if (state) {
-        const city = matchIndianCity(state, [postOffice.District, postOffice.Name]);
-        return { state, city };
-      }
+    if (err instanceof IndiaPincodeApiError && err.code === 'NOT_FOUND') {
+      return {
+        status: 'empty',
+        state: '',
+        city: '',
+        district: '',
+        officeName: '',
+        offices: [],
+        error: 'No postal details found for this PIN code.'
+      };
     }
-  } catch (err) {
-    if (err.name === 'AbortError' && signal?.aborted) throw err;
+    return {
+      status: 'error',
+      state: '',
+      city: '',
+      district: '',
+      officeName: '',
+      offices: [],
+      error: err?.message || 'Unable to fetch PIN code details.'
+    };
   }
-
-  // 4. Nominatim (last-resort fallback)
-  try {
-    const data = await fetchJsonWithTimeout(
-      `https://nominatim.openstreetmap.org/search?postalcode=${cleanedPin}&country=India&format=json&addressdetails=1&limit=1`,
-      signal
-    );
-    const addr = data?.[0]?.address;
-    if (addr) {
-      const state = matchIndianState(addr.state);
-      if (state) {
-        const city = matchIndianCity(state, [addr.state_district, addr.city, addr.town, addr.county]);
-        return { state, city };
-      }
-    }
-  } catch (err) {
-    if (err.name === 'AbortError' && signal?.aborted) throw err;
-  }
-
-  return null;
 }
