@@ -26,7 +26,7 @@ import {
 } from 'lucide-react';
 import SignatureCanvas from '../../components/SignatureCanvas';
 import { useAlert } from '../../context/AlertProvider';
-import { indianStatesAndCities } from '../../utils/indiaLocationData';
+import { indianStatesAndCities, lookupPincodeLocation } from '../../utils/indiaLocationData';
 import PMISLogo from '../../components/common/PMISLogo';
 
 // --- SEARCHABLE DROPDOWN COMPONENT ---
@@ -203,39 +203,34 @@ const AdmissionForm = () => {
   useEffect(() => {
     if (isGpsDetecting.current) return;
 
+    const pin = formData.pincode.trim();
+    if (pin.length !== 6) return;
+
+    const controller = new AbortController();
     const fetchLocationByPincode = async () => {
-      const pin = formData.pincode.trim();
-      if (pin.length === 6) {
-        try {
-          const res = await fetch(`https://api.postalpincode.in/pincode/${pin}`);
-          const data = await res.json();
-
-          if (data && data[0] && data[0].Status === 'Success' && data[0].PostOffice) {
-            const postOffice = data[0].PostOffice[0];
-            let detectedState = postOffice.State;
-
-            const localStates = Object.keys(indianStatesAndCities);
-            const matchedState = localStates.find(s =>
-              s.toLowerCase().replace(/ and /g, ' & ') === detectedState.toLowerCase().replace(/ and /g, ' & ') ||
-              s.toLowerCase().replace(/ & /g, ' and ') === detectedState.toLowerCase().replace(/ & /g, ' and ')
-            );
-
-            if (matchedState) {
-              setFormData(prev => ({
-                ...prev,
-                state: matchedState,
-                city: postOffice.Name || postOffice.District || prev.city
-              }));
-              setLocationDetected(true);
-              showAlert(`Location detected: ${postOffice.District || postOffice.State}`, 'success');
-            }
-          }
-        } catch (err) {
+      try {
+        const result = await lookupPincodeLocation(pin, { signal: controller.signal });
+        if (result?.state) {
+          setFormData(prev => ({
+            ...prev,
+            state: result.state,
+            city: result.city || prev.city
+          }));
+          setLocationDetected(true);
+          showAlert(`Location detected: ${result.city || result.state}`, 'success');
+        } else {
+          showAlert('Could not detect location for this PIN code. Please select State & City manually.', 'warning');
+        }
+      } catch (err) {
+        if (err.name !== 'AbortError') {
           console.error('Pincode lookup failed', err);
+          showAlert('Could not detect location for this PIN code. Please select State & City manually.', 'warning');
         }
       }
     };
+
     fetchLocationByPincode();
+    return () => controller.abort();
   }, [formData.pincode]);
 
   // Geolocation detector

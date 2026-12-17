@@ -172,3 +172,168 @@ export const indianStatesAndCities = {
   "Lakshadweep": ["Agatti", "Amini", "Andrott", "Bithra", "Chethlath", "Kadamath", "Kalpeni", "Kavaratti", "Kiltan", "Minicoy"],
   "Puducherry": ["Karaikal", "Mahe", "Puducherry", "Yanam"]
 };
+
+const STATE_ALIASES = {
+  "new delhi": "Delhi",
+  "nct of delhi": "Delhi",
+  "delhi": "Delhi",
+  "orissa": "Odisha",
+  "uttaranchal": "Uttarakhand",
+  "pondicherry": "Puducherry",
+  "telengana": "Telangana",
+  "andaman & nicobar": "Andaman and Nicobar Islands",
+  "andaman and nicobar": "Andaman and Nicobar Islands",
+  "andaman & nicobar islands": "Andaman and Nicobar Islands",
+  "dadra & nagar haveli": "Dadra and Nagar Haveli and Daman and Diu",
+  "dadra and nagar haveli": "Dadra and Nagar Haveli and Daman and Diu",
+  "daman & diu": "Dadra and Nagar Haveli and Daman and Diu",
+  "daman and diu": "Dadra and Nagar Haveli and Daman and Diu",
+  "jammu & kashmir": "Jammu and Kashmir"
+};
+
+/**
+ * Matches a raw state/UT name from an external API to a key in `indianStatesAndCities`.
+ */
+export function matchIndianState(rawState) {
+  if (!rawState || typeof rawState !== 'string') return '';
+  const cleaned = rawState.trim().toLowerCase().replace(/\s+/g, ' ');
+  if (STATE_ALIASES[cleaned]) return STATE_ALIASES[cleaned];
+
+  const normalized = cleaned.replace(/ & /g, ' and ');
+  if (STATE_ALIASES[normalized]) return STATE_ALIASES[normalized];
+
+  const localStates = Object.keys(indianStatesAndCities);
+  return (
+    localStates.find(s => s.toLowerCase() === cleaned || s.toLowerCase() === normalized) || ''
+  );
+}
+
+/**
+ * Matches candidate city/district names against the known list for `matchedState`,
+ * falling back to the first non-empty candidate if no list entry matches.
+ */
+export function matchIndianCity(matchedState, candidates = []) {
+  const valid = candidates.map(c => (c || '').trim()).filter(Boolean);
+  if (!valid.length) return '';
+
+  const list = matchedState ? (indianStatesAndCities[matchedState] || []) : [];
+  for (const candidate of valid) {
+    const lower = candidate.toLowerCase().replace(/\s+district$/i, '').trim();
+    const exact = list.find(item => item.toLowerCase() === lower);
+    if (exact) return exact;
+  }
+  for (const candidate of valid) {
+    const lower = candidate.toLowerCase().replace(/\s+district$/i, '').trim();
+    const partial = list.find(
+      item => item.toLowerCase().includes(lower) || lower.includes(item.toLowerCase())
+    );
+    if (partial) return partial;
+  }
+  return valid[0];
+}
+
+async function fetchJsonWithTimeout(url, externalSignal, timeoutMs = 5000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      clearTimeout(timer);
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
+  try {
+    const res = await fetch(url, { signal: controller.signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+  }
+}
+
+/**
+ * Resolves `{ state, city }` for a 6-digit Indian PIN code using multiple
+ * HTTPS + CORS-compatible providers with automatic fallback.
+ */
+export async function lookupPincodeLocation(pin, { signal } = {}) {
+  const cleanedPin = String(pin || '').trim();
+  if (!/^\d{6}$/.test(cleanedPin)) return null;
+
+  // 1. Zippopotam.us (Cloudflare-backed, CORS-enabled, reliable HTTPS)
+  try {
+    const data = await fetchJsonWithTimeout(`https://api.zippopotam.us/in/${cleanedPin}`, signal);
+    const place = data?.places?.[0];
+    if (place) {
+      const state = matchIndianState(place.state);
+      if (state) {
+        const city = matchIndianCity(state, [place['place name']]);
+        return { state, city };
+      }
+    }
+  } catch (err) {
+    if (err.name === 'AbortError' && signal?.aborted) throw err;
+  }
+
+  // 2. Photon (Komoot/OSM, CORS-enabled, includes county/district)
+  try {
+    const data = await fetchJsonWithTimeout(
+      `https://photon.komoot.io/api/?q=${cleanedPin}%20India&limit=3`,
+      signal
+    );
+    const match = (data?.features || []).find(f => {
+      const p = f?.properties;
+      return p?.countrycode === 'IN' && (!p.postcode || p.postcode === cleanedPin);
+    });
+    if (match?.properties) {
+      const p = match.properties;
+      const state = matchIndianState(p.state);
+      if (state) {
+        const city = matchIndianCity(state, [p.county, p.city, p.district, p.name]);
+        return { state, city };
+      }
+    }
+  } catch (err) {
+    if (err.name === 'AbortError' && signal?.aborted) throw err;
+  }
+
+  // 3. India Post API (fallback when SSL/network allows)
+  try {
+    const data = await fetchJsonWithTimeout(
+      `https://api.postalpincode.in/pincode/${cleanedPin}`,
+      signal
+    );
+    const postOffice = data?.[0]?.Status === 'Success' ? data[0]?.PostOffice?.[0] : null;
+    if (postOffice) {
+      const state = matchIndianState(postOffice.State);
+      if (state) {
+        const city = matchIndianCity(state, [postOffice.District, postOffice.Name]);
+        return { state, city };
+      }
+    }
+  } catch (err) {
+    if (err.name === 'AbortError' && signal?.aborted) throw err;
+  }
+
+  // 4. Nominatim (last-resort fallback)
+  try {
+    const data = await fetchJsonWithTimeout(
+      `https://nominatim.openstreetmap.org/search?postalcode=${cleanedPin}&country=India&format=json&addressdetails=1&limit=1`,
+      signal
+    );
+    const addr = data?.[0]?.address;
+    if (addr) {
+      const state = matchIndianState(addr.state);
+      if (state) {
+        const city = matchIndianCity(state, [addr.state_district, addr.city, addr.town, addr.county]);
+        return { state, city };
+      }
+    }
+  } catch (err) {
+    if (err.name === 'AbortError' && signal?.aborted) throw err;
+  }
+
+  return null;
+}
